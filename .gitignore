@@ -1,0 +1,59 @@
+# 本地 SDK、NuGet 缓存、临时测试和离线发布包
+/.tools/
+/artifacts/
+
+# 详细开发方案仅保留在本地
+/部署工具详细开发方案.md
+
+# .NET 构建和测试产物
+[Bb]in/
+[Oo]bj/
+TestResults/
+*.exe
+*.dll
+*.pdb
+*.nupkg
+*.snupkg
+
+# 第三方 Nginx 不随源码入库，只保留本项目维护的部署模板
+**/nginx-1.24.0/*
+!/src/yuchenDt.Deploy/nginx-1.24.0/conf/
+/src/yuchenDt.Deploy/nginx-1.24.0/conf/*
+!/src/yuchenDt.Deploy/nginx-1.24.0/conf/deploy-nginx.conf
+
+# 业务制品和安装包
+*.jar
+*.zip
+*.msi
+*.dmp
+dist/
+/jdk17/
+
+# 工具运行配置、部署状态、日志及临时文件
+config.json
+config.json.*
+.yuchenDt/
+deploy-tool-logs/
+*.log
+*.pid
+*.tmp
+*.bak
+
+# 本地环境和密钥
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+
+# IDE 与操作系统生成的本地文件
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.publishsettings
+Thumbs.db
+.DS_Store

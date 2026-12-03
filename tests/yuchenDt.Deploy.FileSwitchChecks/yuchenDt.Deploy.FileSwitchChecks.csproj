@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 直接测试实际切换代码，不引入 GUI 或第三方测试依赖。 -->
+    <Compile Include="../../src/yuchenDt.Deploy/DeploymentFileSwitch.cs" Link="DeploymentFileSwitch.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/DeploymentLayout.cs" Link="DeploymentLayout.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/LocalPath.cs" Link="LocalPath.cs" />
+  </ItemGroup>
+</Project>
