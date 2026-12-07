@@ -28,6 +28,7 @@ internal sealed class MainForm : Form
     private readonly Button _runPreflight = new() { Text = "开始预检", AutoSize = true };
     private readonly Button _runStaging = new() { Text = "暂存并校验", AutoSize = true };
     private readonly Button _runDeployment = new() { Text = "一键部署", AutoSize = true };
+    private readonly Button _mysqlUpdate = new() { Text = "MySQL 增量更新…", AutoSize = true };
     private readonly Button _stopServices = new() { Text = "停止服务", AutoSize = true, Enabled = false };
     private readonly Button _openAccess = new() { Text = "打开访问地址", AutoSize = true, Enabled = false };
     private readonly Label _status = CreateLabel("状态：尚未检查");
@@ -119,6 +120,12 @@ internal sealed class MainForm : Form
         _runPreflight.Click += OnPreflightClick;
         _runStaging.Click += OnStagingClick;
         _runDeployment.Click += OnDeployClick;
+        _mysqlUpdate.Click += (_, _) =>
+        {
+            // 独立窗口执行 SQL，关闭前不允许从主窗口发起其他操作。
+            using var update = new MySqlUpdateForm(_log);
+            update.ShowDialog(this);
+        };
         _stopServices.Click += OnStopClick;
         _openAccess.Click += OnOpenAccessClick;
         Shown += async (_, _) => await RefreshSelectedDirectoryAsync();
@@ -179,6 +186,7 @@ internal sealed class MainForm : Form
         var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Left };
         actions.Controls.Add(_runPreflight);
         actions.Controls.Add(_runStaging);
+        actions.Controls.Add(_mysqlUpdate);
         actions.Controls.Add(_runDeployment);
         actions.Controls.Add(_stopServices);
         actions.Controls.Add(_openAccess);
@@ -424,7 +432,8 @@ internal sealed class MainForm : Form
         var confirmation = MessageBox.Show(this,
             $"目标：{settings.DeploymentRoot}\r\n代理：{option.Text}\r\n前端监听：127.0.0.1:{settings.FrontendPort}\r\n后端转发：127.0.0.1:{settings.BackendPort}\r\n\r\n" +
             "请确认后端配置实际使用上面的端口；工具不会修改 JAR 或启动参数。\r\n" +
-            "本次会切换该目录内的受管文件，并启动后端 JAR 与随包 Nginx。请确认包、JDK 和目录可信，目录不允许其他低权限用户写入，且后端使用的是本次预期的配置与数据库。\r\n业务由你自行在浏览器登录验收。是否继续？",
+            "本次会切换该目录内的受管文件，并启动后端 JAR 与随包 Nginx。请确认包、JDK 和目录可信，目录不允许其他低权限用户写入，且后端使用的是本次预期的配置与数据库。\r\n" +
+            "本操作不会执行 SQL。如本次版本需要数据库更新，请先确认已通过独立入口或其他方式执行成功。\r\n业务由你自行在浏览器登录验收。是否继续？",
             "确认一键部署", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         if (confirmation != DialogResult.Yes)
             return;
@@ -562,7 +571,7 @@ internal sealed class MainForm : Form
         foreach (var control in new Control[] { _backendJar, _frontendZip, _deploymentRoot, _browseJar, _browseZip, _browseRoot,
             _frontendPort, _backendPort, _apiMode, _runDeployment })
             control.Enabled = !checking && !_keepDeploymentRoot;
-        _runPreflight.Enabled = _runStaging.Enabled = !checking;
+        _runPreflight.Enabled = _runStaging.Enabled = _mysqlUpdate.Enabled = !checking;
         _stopServices.Enabled = !checking && _canStopServices;
         _openAccess.Enabled = !checking && _accessUrl is not null;
         _useBackendRecommendation.Enabled = !checking && !_keepDeploymentRoot;
