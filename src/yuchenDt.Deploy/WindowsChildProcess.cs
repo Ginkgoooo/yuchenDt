@@ -91,30 +91,31 @@ internal sealed class WindowsChildProcess : IDisposable
         return new ProcessIdentity(Pid, creation, image.ToString());
     }
 
-    public static WindowsChildProcess? OpenVerified(ProcessIdentity identity, bool allowTerminate = false)
+    public static WindowsChildProcess? OpenVerified(ProcessIdentity identity, bool allowTerminate = false) =>
+        OpenVerifiedCore(identity, allowTerminate, treatReusedPidAsExited: false);
+
+    public static bool IsStillRunning(ProcessIdentity identity, bool treatReusedPidAsExited)
+    {
+        using var process = OpenVerifiedCore(identity, allowTerminate: false, treatReusedPidAsExited);
+        return process is not null;
+    }
+
+    private static WindowsChildProcess? OpenVerifiedCore(ProcessIdentity identity, bool allowTerminate, bool treatReusedPidAsExited)
     {
         if (identity.Pid == 0 || identity.CreationFileTime <= 0 || !Path.IsPathFullyQualified(identity.ExecutablePath))
             throw new IOException("进程记录不完整，拒绝操作。");
-        const uint query = 0x1000, synchronize = 0x100000, terminate = 1;
-        var handle = OpenProcess(query | synchronize | (allowTerminate ? terminate : 0u), false, identity.Pid);
-        if (handle.IsInvalid)
-        {
-            var error = Marshal.GetLastWin32Error();
-            handle.Dispose();
-            if (error == 87) // 该 PID 已不存在。
-                return null;
-            throw new Win32Exception(error, $"无法核对 PID {identity.Pid}，未发送停止指令。");
-        }
-
-        var process = new WindowsChildProcess(identity.Pid, handle);
+        var process = OpenActive(identity.Pid, allowTerminate);
+        if (process is null)
+            return null;
         try
         {
-            if (process.WaitForExit(0))
+            var current = process.ReadIdentity();
+            // 只读恢复检查可以确认同一 PID 上的更新进程属于另一实例；停止仍要求完整身份匹配。
+            if (treatReusedPidAsExited && current.CreationFileTime > identity.CreationFileTime)
             {
                 process.Dispose();
                 return null;
             }
-            var current = process.ReadIdentity();
             if (current.CreationFileTime != identity.CreationFileTime ||
                 !string.Equals(current.ExecutablePath, identity.ExecutablePath, StringComparison.OrdinalIgnoreCase))
                 throw new IOException($"PID {identity.Pid} 的启动时间或程序路径不符，未发送停止指令。");
@@ -125,6 +126,40 @@ internal sealed class WindowsChildProcess : IDisposable
             process.Dispose();
             throw;
         }
+    }
+
+    public static bool IsRunningExecutable(uint pid, string executablePath)
+    {
+        using var process = OpenActive(pid, allowTerminate: false);
+        return process is not null && string.Equals(process.ReadIdentity().ExecutablePath, executablePath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static WindowsChildProcess? OpenActive(uint pid, bool allowTerminate)
+    {
+        const uint query = 0x1000, synchronize = 0x100000, terminate = 1;
+        var handle = OpenProcess(query | synchronize | (allowTerminate ? terminate : 0u), false, pid);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            if (error == 87) // 该 PID 已不存在。
+                return null;
+            throw new Win32Exception(error, $"无法核对 PID {pid}，未发送停止指令。");
+        }
+
+        var process = new WindowsChildProcess(pid, handle);
+        try
+        {
+            if (!process.WaitForExit(0))
+                return process;
+        }
+        catch
+        {
+            process.Dispose();
+            throw;
+        }
+        process.Dispose();
+        return null;
     }
 
     public bool WaitForExit(uint milliseconds) => WaitForSingleObject(_handle, milliseconds) switch

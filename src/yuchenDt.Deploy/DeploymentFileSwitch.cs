@@ -8,6 +8,20 @@ internal sealed class DeploymentRecoveryRequiredException(string message, Except
 
 internal static class DeploymentFileSwitch
 {
+    private const string ServicesStartedEntry = "受管进程已启动，业务待人工验收";
+
+    public static void RequireCompletedSwitch(string root, Guid attemptId)
+    {
+        var owner = Path.Combine(DeploymentLayout.ManagedRoot(root), "managed-root");
+        LocalPath.RequireOrdinaryFile(owner);
+        RequireOwnerMatches(owner, root);
+        var journal = Path.Combine(DeploymentLayout.StagingRoot(root), attemptId.ToString("N"), "switch.journal");
+        LocalPath.RequireOrdinaryFile(journal);
+        // 已回退的尝试也会归档；只有成功启动的批次才有这个末尾标记。
+        if (File.ReadLines(journal).LastOrDefault()?.EndsWith(" " + ServicesStartedEntry, StringComparison.Ordinal) != true)
+            throw new IOException("上次部署的归档记录未确认受管进程成功启动。");
+    }
+
     // 调用方须先校验暂存批次、确认交付目录只对可信运维可写，并确认该目录的服务已停止。
     // 启动回调正常返回才提交；若调用方不能确认进程状态，保留待处理记录和所有制品。
     public static FileSwitchResult Apply(string deploymentRoot, Guid attemptId, Action? afterSwitch = null)
@@ -31,10 +45,9 @@ internal static class DeploymentFileSwitch
             throw new IOException("该批次已有切换现场，拒绝复用。请生成新的暂存批次。");
 
         var owner = Path.Combine(managed, "managed-root");
-        var ownerContent = $"yuchenDt-file-switch-v1\n{root}";
         var replacing = IsOrdinaryIfPresent(owner, directory: false);
-        if (replacing && !string.Equals(File.ReadAllText(owner), ownerContent, StringComparison.OrdinalIgnoreCase))
-            throw new IOException("受管目录标记不匹配，拒绝切换。请核对目录来源。");
+        if (replacing)
+            RequireOwnerMatches(owner, root);
 
         var configPath = Path.GetFullPath(DeploymentLayout.NginxConfigRelativePath, managed);
         var stagedConfigPath = Path.GetFullPath(DeploymentLayout.NginxConfigRelativePath, Path.Combine(attempt, "nginx-check"));
@@ -86,7 +99,7 @@ internal static class DeploymentFileSwitch
                 if (replacing)
                     LocalPath.CreateOrdinaryDirectory(previous);
                 else
-                    WriteOwnerDraft(ownerDraft, ownerContent);
+                    WriteOwnerDraft(ownerDraft, OwnerContent(root));
 
                 foreach (var move in moves)
                 {
@@ -122,7 +135,7 @@ internal static class DeploymentFileSwitch
 
             // 回调成功后可能已有进程使用新文件。此处写盘失败不得再回退文件。
             if (switchFailure is null && afterSwitch is not null)
-                Append(journal, "受管进程已启动，业务待人工验收");
+                Append(journal, ServicesStartedEntry);
         }
 
         try
@@ -182,6 +195,14 @@ internal static class DeploymentFileSwitch
         {
             return null;
         }
+    }
+
+    private static string OwnerContent(string root) => $"yuchenDt-file-switch-v1\n{root}";
+
+    private static void RequireOwnerMatches(string owner, string root)
+    {
+        if (!string.Equals(File.ReadAllText(owner), OwnerContent(root), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("受管目录标记不匹配，请核对目录来源。");
     }
 
     private static void WriteOwnerDraft(string path, string value)

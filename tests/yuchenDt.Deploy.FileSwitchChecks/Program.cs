@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using yuchenDt.Deploy;
 
@@ -71,6 +74,100 @@ Require(File.ReadAllText(pending) == "模拟异常中断记录", "不能自动�
 Console.WriteLine("[通过] 有上次中断记录时阻止继续切换");
 
 CheckFrontendBinding(Path.Combine(sandbox, "frontend-binding"));
+CheckStalePidRecovery(Path.Combine(sandbox, "stale-pid"));
+
+static void CheckStalePidRecovery(string root)
+{
+    var switched = Prepare(root, "已部署");
+    DeploymentFileSwitch.Apply(root, switched, () => { }); // 只写入已完成记录，不启动服务。
+    var noLaunch = Prepare(root, "无启动记录");
+    ExpectRefusal(() => DeploymentFileSwitch.Apply(root, noLaunch, () => throw new IOException("模拟启动失败")), "已恢复");
+
+    var preflight = new PreflightChecks(root);
+    var deployment = new DeploymentCoordinator(preflight, new StagingValidation(new NginxConfiguration(root)), new DeploymentServices(root));
+    var store = new DeploymentRunStateStore(root);
+    var pidPath = DeploymentLayout.NginxPidFile(root);
+    var currentPid = checked((uint)Environment.ProcessId);
+    var nginx = new StartedService(ServiceKind.Nginx, new ProcessIdentity(currentPid, 1, DeploymentLayout.NginxExecutable(root)), "");
+    // 一个 PID 不存在，另一个已被较新进程复用。旧 Nginx 的文件内容仍与旧记录匹配。
+    var backend = new StartedService(ServiceKind.Backend, new ProcessIdentity(0x7fff_fffc, 1, Path.Combine(root, "java.exe")), "");
+    var occupied = WindowsTcpListeners.Read().Select(entry => entry.Endpoint.Port).ToHashSet();
+    var freePorts = Enumerable.Range(48500, 1000).Where(port => !occupied.Contains(port)).Take(2).ToArray();
+    Require(freePorts.Length == 2, "测试需要两个当前无监听的端口。");
+    var state = new DeploymentRunState(root, switched, null, backend, nginx, freePorts[0], freePorts[1]);
+    var pidText = currentPid.ToString(CultureInfo.InvariantCulture) + "\r\n";
+    WriteNew(pidPath, pidText);
+    store.Save(state);
+
+    var view = deployment.Inspect(root);
+    var recoverable = view.RecoverablePid ?? throw new InvalidOperationException("完整且已退出的部署应允许归档相符的 PID。");
+    Require(!view.MustKeepRoot && !view.CanStop && !view.CanOpen && File.ReadAllText(pidPath) == pidText,
+        "恢复候选应允许开启服务，且只读检查必须保留 PID 文件。");
+    var settings = new DeploymentSettings
+    {
+        DeploymentRoot = root,
+        BackendPort = state.BackendPort,
+        FrontendBinding = new NginxListenBinding(state.FrontendAddress, state.FrontendPort)
+    };
+    var progress = new Progress<string>();
+    ExpectRefusal(() => deployment.Deploy(settings, ApiProxyPathMode.PreservePrefix, progress, null), "重新确认开启服务");
+    ExpectRefusal(() => deployment.Deploy(settings, ApiProxyPathMode.PreservePrefix, progress,
+        recoverable with { AttemptId = Guid.NewGuid() }), "重新确认开启服务");
+    ExpectRefusal(() => deployment.Deploy(settings, ApiProxyPathMode.PreservePrefix, progress, recoverable), "部署预检未通过");
+    Require(File.ReadAllText(pidPath) == pidText && store.Load() == state, "未确认或预检失败时不得归档 PID。");
+    Console.WriteLine("[通过] 确认同一批次后才允许恢复，预检失败保留原现场");
+
+    store.Save(state with { AttemptId = noLaunch });
+    RequireBlocked("归档记录未确认受管进程成功启动");
+    // 用当前测试进程的真实身份核对存活分支。无论文件可否用于停止，都不能恢复。
+    using (var self = System.Diagnostics.Process.GetCurrentProcess())
+    {
+        var live = new ProcessIdentity(currentPid, self.StartTime.ToFileTimeUtc(), Environment.ProcessPath!);
+        store.Save(state with { Nginx = nginx with { Identity = live } });
+        view = deployment.Inspect(root);
+        Require(view.NginxRunning && view.MustKeepRoot && view.RecoverablePid is null, "受管进程还在运行时不能归档 PID。");
+        store.Save(state with { Nginx = nginx with { Identity = live with { ExecutablePath = nginx.Identity.ExecutablePath } } });
+        ExpectRefusal(() => deployment.Inspect(root), "启动时间或程序路径不符");
+    }
+    store.Save(state with { Nginx = null });
+    RequireBlocked("无法对应到已核验的实例");
+    store.Save(state);
+    File.WriteAllText(pidPath, "1");
+    RequireBlocked("PID 文件与上次记录的主进程不符");
+    ExpectRefusal(() => DeploymentServices.ArchiveStaleNginxPid(root, recoverable.NginxIdentity), "PID 文件与上次记录的主进程不符");
+    File.WriteAllText(pidPath, pidText);
+
+    using (var listener = new TcpListener(IPAddress.Loopback, 0))
+    {
+        listener.Start();
+        var occupiedPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        store.Save(state with { FrontendPort = occupiedPort, BackendPort = freePorts.First(port => port != occupiedPort) });
+        RequireBlocked("已被监听");
+    }
+    store.Save(state);
+    var archive = DeploymentServices.ArchiveStaleNginxPid(root, recoverable.NginxIdentity);
+    Require(!File.Exists(pidPath) && File.ReadAllText(archive) == pidText && store.Load() == state &&
+        !deployment.Inspect(root).MustKeepRoot, "原样保留 PID 备份，且归档后再次打开时仍应允许开启服务。");
+    Console.WriteLine("[通过] 拒绝身份不符和端口占用，归档后保留原运行记录并解除锁定");
+
+    WriteNew(pidPath, pidText);
+    // 未完成启动或切换时保持严格身份校验，模拟原 PID 已退出且没有复用。
+    var interruptedNginx = nginx with { Identity = nginx.Identity with { Pid = 0x7fff_fff8 } };
+    store.Save(state with { Starting = ServiceKind.Nginx, Nginx = interruptedNginx });
+    RequireBlocked("未完成的启动记录");
+    store.Save(state with { Nginx = interruptedNginx });
+    WriteNew(Path.Combine(DeploymentLayout.ManagedRoot(root), "switch.pending"), "模拟异常中断");
+    RequireBlocked("未完成的文件切换记录");
+    Require(File.ReadAllText(pidPath) == pidText, "有未完成记录时保留原 PID 文件。");
+    Console.WriteLine("[通过] 启动或切换被中断时继续拦截并保留现场");
+
+    void RequireBlocked(string reason)
+    {
+        var blocked = deployment.Inspect(root);
+        Require(blocked.MustKeepRoot && blocked.RecoverablePid is null && blocked.ReviewReason?.Contains(reason, StringComparison.Ordinal) == true,
+            $"应保留锁定原因：{reason}。实际：{blocked.ReviewReason}");
+    }
+}
 
 static void CheckFrontendBinding(string root)
 {

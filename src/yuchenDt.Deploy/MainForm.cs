@@ -56,6 +56,7 @@ internal sealed class MainForm : Form
     private bool _checking;
     private bool _keepDeploymentRoot;
     private bool _canStopServices;
+    private StaleNginxPid? _recoverablePid;
     private string? _inspectedRoot;
     private string? _accessUrl;
     private NginxListenBinding? _configuredFrontend;
@@ -118,6 +119,7 @@ internal sealed class MainForm : Form
             // 路径修改后，之前的进程身份和访问地址不再对应当前目录。
             _inspectedRoot = null;
             _canStopServices = false;
+            _recoverablePid = null;
             _accessUrl = null;
             _stopServices.Enabled = _openAccess.Enabled = false;
             OnInputChanged(sender, e);
@@ -344,7 +346,8 @@ internal sealed class MainForm : Form
             _details.Lines = results.Select(result => $"[{OutcomeText(result.Outcome)}] {result.Item}：{result.Detail}").ToArray();
             _status.Text = results.Any(result => result.Outcome == CheckOutcome.Failed) ? "状态：基础预检未通过"
                 : results.Any(result => result.Outcome == CheckOutcome.Warning) ? "状态：基础预检完成，有提示"
-                : "状态：基础预检通过（未部署）";
+                : "状态：基础预检通过";
+            await RefreshDeploymentViewAsync(settings.DeploymentRoot, keepStatus: true);
             WriteLog("基础预检结束：" + string.Join("；", results.Select(result => $"{result.Item}={OutcomeText(result.Outcome)}")));
         }
         finally
@@ -440,9 +443,11 @@ internal sealed class MainForm : Form
         if (!CheckPortInput(settings))
             return;
 
+        var confirmedPid = _recoverablePid;
+        var recoveryHint = confirmedPid is null ? "" : "本次会复核并改名备份残留的 nginx.pid，不会向旧 PID 发送停止指令。\r\n";
         var confirmation = MessageBox.Show(this,
             $"目标：{settings.DeploymentRoot}\r\n代理：{option.Text}\r\n前端监听：{settings.FrontendBinding}\r\n后端转发：127.0.0.1:{settings.BackendPort}\r\n\r\n" +
-            "请确认后端配置实际使用上面的端口；工具不会修改 JAR 或启动参数。\r\n" +
+            recoveryHint + "请确认后端配置实际使用上面的端口；工具不会修改 JAR 或启动参数。\r\n" +
             "本次会切换该目录内的受管文件，并启动后端 JAR 与随包 Nginx。请确认包、JDK 和目录可信，目录不允许其他低权限用户写入，且后端使用的是本次预期的配置与数据库。\r\n" +
             "本操作不会执行 SQL。如本次版本需要数据库更新，请先确认已通过独立入口或其他方式执行成功。\r\n业务由你自行在浏览器登录验收。是否继续？",
             "确认开启服务", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
@@ -461,8 +466,8 @@ internal sealed class MainForm : Form
         });
         await RunServiceOperationAsync(settings.DeploymentRoot, "部署", () =>
         {
-            var result = _deployment.Deploy(settings, option.Mode, progress);
-            return $"文件切换记录：{result.JournalPath}";
+            var (files, archivedPid) = _deployment.Deploy(settings, option.Mode, progress, confirmedPid);
+            return $"文件切换记录：{files.JournalPath}" + (archivedPid is null ? "" : $"{Environment.NewLine}残留 PID 备份：{archivedPid}");
         });
     }
 
@@ -542,6 +547,7 @@ internal sealed class MainForm : Form
             var state = await Task.Run(() => _deployment.Inspect(root));
             _keepDeploymentRoot = state.MustKeepRoot;
             _canStopServices = state.CanStop;
+            _recoverablePid = state.RecoverablePid;
             _accessUrl = state.CanOpen ? state.Ports?.AccessUrl : null;
             if (state.MustKeepRoot && state.Ports is { } ports)
             {
@@ -549,10 +555,12 @@ internal sealed class MainForm : Form
                 _backendPort.Text = ports.Backend.ToString(CultureInfo.InvariantCulture);
             }
             var details = new List<string>();
-            if (state.NeedsReview)
-                details.Add("存在未完成的部署记录，请核对现场；不会自动继续部署或回退。");
-            if (state.StopBlockedReason is { } stopBlockedReason)
+            if (state.ReviewReason is { } reviewReason)
+                details.Add($"无法启用「开启服务」：{reviewReason}");
+            if (state.StopBlockedReason is { } stopBlockedReason && stopBlockedReason != state.ReviewReason)
                 details.Add($"无法启用「停止服务」：{stopBlockedReason}");
+            if (state.RecoverablePid is not null)
+                details.Add("上次运行的 Nginx PID 文件仍在，已核对服务退出。点「开启服务」并确认后才会复核及备份。");
             if (state.BackendLog is not null)
                 details.Add($"后端日志：{state.BackendLog}");
             if (state.NginxLog is not null)
@@ -565,16 +573,20 @@ internal sealed class MainForm : Form
             }
             if (details.Count > 0)
                 _details.AppendText((_details.TextLength == 0 ? "" : Environment.NewLine) + string.Join(Environment.NewLine, details));
-            if (!keepStatus && state.MustKeepRoot)
-                _status.Text = state.CanOpen ? "状态：已启动，待人工验收"
-                    : "状态：部分服务运行或存在未完成记录，请核对";
+            var runStatus = state.CanOpen ? "已启动，待人工验收"
+                : state.ReviewReason is not null ? "运行记录需核对，见详情"
+                : state.MustKeepRoot ? "部分服务运行，请核对"
+                : state.RecoverablePid is not null ? "服务已停止，可开启（发现残留 PID）" : null;
+            if (runStatus is not null)
+                _status.Text = keepStatus ? $"{_status.Text}；{runStatus}" : $"状态：{runStatus}";
         }
         catch (Exception ex) when (DeploymentCoordinator.IsOperationError(ex))
         {
             _keepDeploymentRoot = ex is not ArgumentException;
             _canStopServices = false;
+            _recoverablePid = null;
             _accessUrl = null;
-            _status.Text = "状态：无法核对运行记录";
+            _status.Text = keepStatus ? $"{_status.Text}；无法核对运行记录" : "状态：无法核对运行记录";
             _details.AppendText($"{Environment.NewLine}{ex.Message}");
             WriteLog("核对运行记录失败", ex);
         }

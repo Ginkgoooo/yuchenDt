@@ -3,23 +3,24 @@ using System.Text.Json;
 
 namespace yuchenDt.Deploy;
 
-internal sealed record DeploymentView(bool BackendRunning, bool NginxRunning, bool NeedsReview, string? BackendLog, string? NginxLog,
-    DeploymentPorts? Ports = null, string? StopBlockedReason = null)
+internal sealed record DeploymentView(bool BackendRunning, bool NginxRunning, string? BackendLog, string? NginxLog,
+    DeploymentPorts? Ports = null, string? ReviewReason = null, string? StopBlockedReason = null, StaleNginxPid? RecoverablePid = null)
 {
-    public bool MustKeepRoot => BackendRunning || NginxRunning || NeedsReview;
-    public bool CanOpen => BackendRunning && NginxRunning && !NeedsReview;
+    public bool MustKeepRoot => BackendRunning || NginxRunning || ReviewReason is not null;
+    public bool CanOpen => BackendRunning && NginxRunning && ReviewReason is null;
     public bool CanStop => (BackendRunning || NginxRunning) && StopBlockedReason is null;
 }
 
 internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingValidation staging, DeploymentServices services)
 {
     // 由界面工作线程调用；持有机器级互斥期间不跨 await，避免在线程间释放 Mutex。
-    public FileSwitchResult Deploy(DeploymentSettings settings, ApiProxyPathMode mode, IProgress<string> progress) => Exclusive(() =>
+    public (FileSwitchResult Files, string? ArchivedPid) Deploy(DeploymentSettings settings, ApiProxyPathMode mode, IProgress<string> progress,
+        StaleNginxPid? confirmedPid) => Exclusive(() =>
     {
         var ports = settings.RequirePorts();
         var root = NormalizeRoot(settings.DeploymentRoot);
         LocalPath.RequireOrdinaryDirectoryChain(root);
-        RequireStopped(root);
+        RequireStopped(root, confirmedPid);
         progress.Report("执行部署预检");
         RequirePreflight(settings);
         var jar = LocalPath.Normalize(settings.BackendJar);
@@ -33,16 +34,22 @@ internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingVa
         var backend = LocalPath.CreateOrdinaryDirectory(Path.Combine(attempt, "backend"));
         File.Copy(jar, Path.Combine(backend, "yuchenDt.jar"), overwrite: false);
 
-        // 大包暂存期间状态可能变化；切换前复查受管进程、前端监听地址、端口和 JDK 路径。
-        RequireStopped(root);
+        // 大包暂存期间状态可能变化；只在完成校验并在互斥内复核相同的启动批次和 PID 后归档。
         PreflightChecks.RequireLocalFrontendAddress(ports.Frontend);
         PreflightChecks.RequirePortsFree(ports);
         var (jdk, java) = JdkProbe.Find();
         if (java is null)
             throw new IOException(jdk.Detail);
+        RequireStopped(root, confirmedPid);
+        string? archivedPid = null;
+        if (confirmedPid is not null)
+        {
+            progress.Report("备份上次运行残留的 Nginx PID");
+            archivedPid = DeploymentServices.ArchiveStaleNginxPid(root, confirmedPid.NginxIdentity);
+        }
 
         progress.Report("切换受管文件");
-        return DeploymentFileSwitch.Apply(root, id, () => StartServices(root, id, java, ports, progress));
+        return (DeploymentFileSwitch.Apply(root, id, () => StartServices(root, id, java, ports, progress)), archivedPid);
     });
 
     public void Stop(string deploymentRoot) => Exclusive(() =>
@@ -57,17 +64,41 @@ internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingVa
     public DeploymentView Inspect(string deploymentRoot)
     {
         if (string.IsNullOrWhiteSpace(deploymentRoot))
-            return new DeploymentView(false, false, false, null, null);
+            return new DeploymentView(false, false, null, null);
         var root = NormalizeRoot(deploymentRoot);
         var state = new DeploymentRunStateStore(root).Load();
         var managed = DeploymentLayout.ManagedRoot(root);
         var pending = DeploymentRunStateStore.Exists(Path.Combine(managed, "switch.pending"));
-        var backendRunning = state?.Backend is { } backend && DeploymentServices.IsRunning(backend);
-        var nginxRunning = state?.Nginx is { } nginx && DeploymentServices.IsRunning(nginx);
-        var unresolvedNginx = !nginxRunning && DeploymentRunStateStore.Exists(Path.Combine(managed, "run", "nginx.pid"));
+        var pidExists = DeploymentRunStateStore.Exists(DeploymentLayout.NginxPidFile(root));
         var starting = state?.Starting is not null;
-        string? stopBlockedReason = starting ? "存在未完成的启动记录，请核对现场。"
-            : unresolvedNginx ? "Nginx PID 文件仍存在，但无法对应到已核验的实例。" : null;
+        var checkExited = !pending && state is { Starting: null, Backend: not null, Nginx: not null };
+        var (backendRunning, nginxRunning) = InspectProcesses(state, checkExited);
+        DeploymentPorts? ports = state is null ? null : new DeploymentPorts(
+            new NginxListenBinding(state.FrontendAddress, state.FrontendPort, state.FrontendAlsoLoopback), state.BackendPort);
+        var nginxReview = !nginxRunning && pidExists ? "Nginx PID 文件仍存在，但无法对应到已核验的实例。" : null;
+        StaleNginxPid? recoverablePid = null;
+        if (checkExited && !backendRunning && !nginxRunning && state?.Nginx is { } exitedNginx)
+        {
+            try
+            {
+                DeploymentServices.RequireNginxWorkersExited(exitedNginx);
+                if (pidExists)
+                {
+                    DeploymentFileSwitch.RequireCompletedSwitch(root, state.AttemptId);
+                    DeploymentServices.RequireRecordedNginxPid(root, exitedNginx.Identity);
+                    PreflightChecks.RequirePortsFree(ports!.Value);
+                    recoverablePid = new StaleNginxPid(state.AttemptId, exitedNginx.Identity);
+                    nginxReview = null;
+                }
+            }
+            catch (Exception ex) when (IsOperationError(ex))
+            {
+                nginxReview = ex.Message;
+            }
+        }
+        const string startingReason = "存在未完成的启动记录，请核对现场。";
+        var reviewReason = pending ? "存在未完成的文件切换记录，请核对现场。" : starting ? startingReason : nginxReview;
+        var stopBlockedReason = starting ? startingReason : nginxReview;
         if (stopBlockedReason is null && (backendRunning || nginxRunning))
         {
             try
@@ -79,11 +110,19 @@ internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingVa
                 stopBlockedReason = ex.Message;
             }
         }
-        return new DeploymentView(backendRunning, nginxRunning, pending || starting || unresolvedNginx,
-            state?.Backend?.LogPath, state?.Nginx?.LogPath,
-            state is null ? null : new DeploymentPorts(
-                new NginxListenBinding(state.FrontendAddress, state.FrontendPort, state.FrontendAlsoLoopback), state.BackendPort),
-            stopBlockedReason);
+        return new DeploymentView(backendRunning, nginxRunning, state?.Backend?.LogPath, state?.Nginx?.LogPath,
+            ports, reviewReason, stopBlockedReason, recoverablePid);
+    }
+
+    private static (bool Backend, bool Nginx) InspectProcesses(DeploymentRunState? state, bool checkExited)
+    {
+        // 仅完整批次的两个原进程都不再存在时，才把可核实的 PID 复用判为原服务已退出。
+        // 归档后如果部署失败，旧运行记录仍在；无 PID 文件时也要能按同样方式识别。
+        if (checkExited && state is { Backend: { } backend, Nginx: { } nginx } &&
+            !DeploymentServices.IsRunning(nginx, treatReusedPidAsExited: true) &&
+            !DeploymentServices.IsRunning(backend, treatReusedPidAsExited: true))
+            return (false, false);
+        return (state?.Backend is { } b && DeploymentServices.IsRunning(b), state?.Nginx is { } n && DeploymentServices.IsRunning(n));
     }
 
     internal static bool IsOperationError(Exception ex) => ex is ArgumentException or IOException or InvalidDataException
@@ -154,10 +193,15 @@ internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingVa
         }
     }
 
-    private void RequireStopped(string root)
+    private void RequireStopped(string root, StaleNginxPid? confirmedPid)
     {
-        if (Inspect(root).MustKeepRoot)
-            throw new IOException("发现受管服务正在运行或有未完成记录。请先停止或核对现场，不会继续切换文件。");
+        var view = Inspect(root);
+        if (view.ReviewReason is { } reason)
+            throw new IOException($"运行记录需要核对，未继续切换文件：{reason}");
+        if (view.MustKeepRoot)
+            throw new IOException("发现受管服务正在运行，请先停止，不会继续切换文件。");
+        if (view.RecoverablePid != confirmedPid)
+            throw new IOException("Nginx PID 恢复状态已变化，请核对后重新确认开启服务。未改动运行记录。");
     }
 
     private void RequirePreflight(DeploymentSettings settings)

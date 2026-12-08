@@ -9,6 +9,8 @@ internal static class DeploymentLayout
 
     public static string ManagedRoot(string deploymentRoot) => Path.Combine(deploymentRoot, ".yuchenDt");
 
+    public static string NginxPidFile(string deploymentRoot) => Path.Combine(ManagedRoot(deploymentRoot), "run", "nginx.pid");
+
     public static string StagingRoot(string deploymentRoot) => Path.Combine(ManagedRoot(deploymentRoot), "staging");
 
     public static string NginxExecutable(string packageRoot) => Path.Combine(packageRoot, NginxDirectoryName, "nginx.exe");

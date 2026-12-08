@@ -8,6 +8,8 @@ internal enum ServiceKind { Backend, Nginx }
 
 internal sealed record StartedService(ServiceKind Kind, ProcessIdentity Identity, string LogPath);
 
+internal sealed record StaleNginxPid(Guid AttemptId, ProcessIdentity NginxIdentity);
+
 // 仅供部署编排持有操作权限时调用：部署目录、交付包和 JDK 须来自可信来源，且只能由可信运维写入。
 internal sealed class DeploymentServices(string packageRoot)
 {
@@ -32,9 +34,9 @@ internal sealed class DeploymentServices(string packageRoot)
         var root = LocalPath.Normalize(deploymentRoot);
         var (prefix, config, executable) = ResolveNginx(root);
         var logs = PrepareLogs(root);
-        var run = LocalPath.CreateOrdinaryDirectory(Path.Combine(prefix, "run"));
+        LocalPath.CreateOrdinaryDirectory(Path.Combine(prefix, "run"));
         LocalPath.CreateOrdinaryDirectory(Path.Combine(prefix, "temp"));
-        RequireNoPidFile(Path.Combine(run, "nginx.pid"));
+        RequireNoNginxPid(root);
 
         return StartManaged(ServiceKind.Nginx, executable, prefix, DeploymentLayout.NginxArguments(prefix, config), NewLog(logs, "nginx-start"));
     }
@@ -42,7 +44,7 @@ internal sealed class DeploymentServices(string packageRoot)
     public static void ConfirmNginxStarted(string deploymentRoot, StartedService nginx)
     {
         RequireKind(nginx, ServiceKind.Nginx);
-        var pidFile = Path.Combine(DeploymentLayout.ManagedRoot(deploymentRoot), "run", "nginx.pid");
+        var pidFile = DeploymentLayout.NginxPidFile(deploymentRoot);
         using var master = WindowsChildProcess.OpenVerified(nginx.Identity)
             ?? throw new IOException($"Nginx 进程已退出。日志：{nginx.LogPath}");
         var timer = Stopwatch.StartNew();
@@ -61,13 +63,49 @@ internal sealed class DeploymentServices(string packageRoot)
         throw new TimeoutException($"未确认 Nginx 主进程已写入 PID。日志：{nginx.LogPath}");
     }
 
-    public static void RequireNoNginxPid(string deploymentRoot) =>
-        RequireNoPidFile(Path.Combine(DeploymentLayout.ManagedRoot(deploymentRoot), "run", "nginx.pid"));
+    public static void RequireNoNginxPid(string deploymentRoot) => RequireNoPidFile(DeploymentLayout.NginxPidFile(deploymentRoot));
 
-    public static bool IsRunning(StartedService service)
+    public static bool IsRunning(StartedService service, bool treatReusedPidAsExited = false) =>
+        WindowsChildProcess.IsStillRunning(service.Identity, treatReusedPidAsExited);
+
+    public static void RequireNginxWorkersExited(StartedService nginx)
     {
-        using var process = WindowsChildProcess.OpenVerified(service.Identity);
-        return process is not null;
+        RequireKind(nginx, ServiceKind.Nginx);
+        var executable = nginx.Identity.ExecutablePath;
+        if (!string.Equals(Path.GetFileName(executable), "nginx.exe", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("上次运行记录的 Nginx 程序名无效，不能确认已退出。");
+        // 主进程已退出并不保证工作进程已退出；同一程序路径仍在使用时不能归档 PID 或切换文件。
+        var candidates = Process.GetProcessesByName("nginx");
+        try
+        {
+            foreach (var candidate in candidates)
+            {
+                if (WindowsChildProcess.IsRunningExecutable((uint)candidate.Id, executable))
+                    throw new IOException($"仍有进程使用上次的 Nginx 程序（PID {candidate.Id}），不能确认服务已退出。");
+            }
+        }
+        finally
+        {
+            foreach (var candidate in candidates)
+                candidate.Dispose();
+        }
+    }
+
+    public static void RequireRecordedNginxPid(string root, ProcessIdentity identity)
+    {
+        var path = DeploymentLayout.NginxPidFile(root);
+        if (ReadNginxPid(path) != identity.Pid)
+            throw new IOException($"Nginx PID 文件与上次记录的主进程不符：{path}");
+    }
+
+    // 调用方须持有部署操作互斥，并已复核完成记录、进程状态与用户确认。只移动 PID 文件，不改运行记录。
+    public static string ArchiveStaleNginxPid(string root, ProcessIdentity identity)
+    {
+        RequireRecordedNginxPid(root, identity);
+        var path = DeploymentLayout.NginxPidFile(root);
+        var archive = $"{path}.stale-{Guid.NewGuid():N}";
+        File.Move(path, archive);
+        return archive;
     }
 
     // 界面只读检查停止所需的记录和文件；真正停止时仍会重新核验进程句柄与 PID 文件。
@@ -84,7 +122,7 @@ internal sealed class DeploymentServices(string packageRoot)
     {
         RequireKind(nginx, ServiceKind.Nginx);
         var root = LocalPath.Normalize(deploymentRoot);
-        var pidFile = Path.Combine(DeploymentLayout.ManagedRoot(root), "run", "nginx.pid");
+        var pidFile = DeploymentLayout.NginxPidFile(root);
         using var master = WindowsChildProcess.OpenVerified(nginx.Identity);
         if (master is null)
         {
@@ -132,9 +170,7 @@ internal sealed class DeploymentServices(string packageRoot)
         var target = ResolveNginx(root);
         if (!string.Equals(target.Executable, nginx.Identity.ExecutablePath, StringComparison.OrdinalIgnoreCase))
             throw new IOException("当前随包 Nginx 与已记录的主进程路径不符，未发送退出命令。");
-        var pidFile = Path.Combine(target.Prefix, "run", "nginx.pid");
-        if (ReadNginxPid(pidFile) != nginx.Identity.Pid)
-            throw new IOException($"Nginx PID 文件与受管主进程不符，未发送退出命令：{pidFile}");
+        RequireRecordedNginxPid(root, nginx.Identity);
         return target;
     }
 
