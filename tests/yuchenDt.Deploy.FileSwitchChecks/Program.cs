@@ -1,3 +1,4 @@
+using System.Text.Json;
 using yuchenDt.Deploy;
 
 // 测试不读取用户的配置，不接受部署路径参数，也不删除测试现场。
@@ -69,6 +70,116 @@ CheckActive(managed, "v2");
 Require(File.ReadAllText(pending) == "模拟异常中断记录", "不能自动清理中断记录。");
 Console.WriteLine("[通过] 有上次中断记录时阻止继续切换");
 
+CheckFrontendBinding(Path.Combine(sandbox, "frontend-binding"));
+
+static void CheckFrontendBinding(string root)
+{
+    var template = new NginxTemplate(root);
+    const string sample = """
+        http {
+            server {
+                # 示例：; listen 0.0.0.0:8858; }
+                listen 127.0.0.1:8858;
+                add_header X-Example "listen 0.0.0.0:8858; }";
+                root "@@DEPLOY_DIST@@";
+                location /api/ {
+                    proxy_pass @@DEPLOY_UPSTREAM@@;
+                }
+            }
+        }
+        """;
+    const string loopbackLine = "listen 127.0.0.1:8858;";
+    const string lanLine = "listen 192.168.1.4:8858;";
+    WriteNew(template.FilePath, sample);
+    var loopback = template.ReadBinding();
+    Require(loopback == new NginxListenBinding("127.0.0.1", 8858), "原回环监听应继续支持，注释和引号内容不算指令。");
+    var lanText = sample.Replace(loopbackLine, lanLine, StringComparison.Ordinal);
+    File.WriteAllText(template.FilePath, lanText);
+    var lan = template.ReadBinding();
+    Require(lan == new NginxListenBinding("192.168.1.4", 8858), "应继续支持单条内网监听。");
+    ExpectRefusal(() => template.ReadForDeployment(loopback), "监听已变为");
+    ExpectRefusal(() => template.SavePort(loopback, 8860), "监听已变为");
+    var lanEdit = template.SavePort(lan, 8860);
+    Require(lanEdit == (lan with { Port = 8860 }) && template.ReadBinding() == lanEdit &&
+        File.ReadAllText(template.FilePath) == lanText.Replace(lanLine, "listen 192.168.1.4:8860;", StringComparison.Ordinal),
+        "界面保存单监听端口时不能改写模板其它内容。");
+
+    const string rootLine = "root \"@@DEPLOY_DIST@@\";";
+    var dualText = lanText.Replace(rootLine, $"{rootLine}\n        {loopbackLine}", StringComparison.Ordinal);
+    File.WriteAllText(template.FilePath, dualText);
+    var dual = template.ReadBinding();
+    Require(dual == (lan with { AlsoLoopback = true }), "同一 server 内的两条监听不必相邻；双监听以内网地址为主。");
+    ExpectRefusal(() => template.ReadForDeployment(lan), "监听已变为");
+    ExpectRefusal(() => template.SavePort(lan, 8860), "监听已变为");
+    File.WriteAllText(template.FilePath, sample.Replace(loopbackLine, $"{loopbackLine}\n        {lanLine}", StringComparison.Ordinal));
+    Require(template.ReadBinding() == dual, "调换监听声明顺序不应改变访问地址。");
+    File.WriteAllText(template.FilePath, dualText);
+
+    var settings = new DeploymentSettings { FrontendBinding = dual, BackendPort = 8183 };
+    var ports = settings.RequirePorts();
+    var config = new NginxConfiguration(root).Generate(root, ApiProxyPathMode.PreservePrefix, ports);
+    Require(config.Contains(lanLine, StringComparison.Ordinal) && config.Contains(loopbackLine, StringComparison.Ordinal) &&
+        config.Contains("proxy_pass http://127.0.0.1:8183;", StringComparison.Ordinal) &&
+        ports.AccessUrl == "http://192.168.1.4:8858" && ports.LoopbackAccessUrl == "http://127.0.0.1:8858",
+        "生成配置须保留两条监听，主访问地址使用内网地址，后端继续回环转发。");
+    var edited = template.SavePort(dual, 18858);
+    var expected = dualText.Replace(lanLine, "listen 192.168.1.4:18858;", StringComparison.Ordinal)
+        .Replace(loopbackLine, "listen 127.0.0.1:18858;", StringComparison.Ordinal);
+    Require(edited == (dual with { Port = 18858 }) && template.ReadBinding() == edited && File.ReadAllText(template.FilePath) == expected,
+        "界面保存双监听端口时只应同步改两个端口，即使端口位数发生变化。");
+
+    foreach (var invalid in new[] { "0.0.0.0:8858", "*:8858", "localhost:8858", "[::1]:8858", "192.168.1:8858", "224.0.0.1:8858", "192.168.1.4:65536" })
+    {
+        File.WriteAllText(template.FilePath, sample.Replace("127.0.0.1:8858", invalid, StringComparison.Ordinal));
+        ExpectRefusal(() => template.ReadBinding(), "具体的 IPv4 地址");
+    }
+    var invalidPairs = new (string Text, string Reason)[]
+    {
+        (dualText.Replace(lanLine, "listen 192.168.1.4:8860;", StringComparison.Ordinal), "相同端口"),
+        (sample.Replace("http {", $"http {{\n    server {{ {lanLine} }}", StringComparison.Ordinal), "同一个 server 块"),
+        (dualText.Replace(lanLine, $"{lanLine} listen 192.168.1.5:8858;", StringComparison.Ordinal), "一条或两条"),
+        (dualText.Replace(lanLine, loopbackLine, StringComparison.Ordinal), "非回环的本机 IPv4"),
+        (dualText.Replace(loopbackLine, "listen 192.168.1.5:8858;", StringComparison.Ordinal), "非回环的本机 IPv4")
+    };
+    foreach (var (invalidText, reason) in invalidPairs)
+    {
+        File.WriteAllText(template.FilePath, invalidText);
+        ExpectRefusal(() => template.ReadBinding(), reason);
+    }
+    Console.WriteLine("[通过] 兼容单监听；双监听只接受同一 server 块内的回环和内网 IPv4 同端口配置");
+
+    var settingsStore = new DeploymentSettingsStore(root);
+    WriteNew(settingsStore.FilePath, """{"frontendPort":7777,"backendPort":8183}""");
+    var loadedSettings = settingsStore.Load();
+    Require(loadedSettings.LegacyFrontendPort == 0 && loadedSettings.FrontendBinding is null && loadedSettings.BackendPort == 8183,
+        "读取旧配置时不得使用旧前端端口。");
+    settingsStore.Save(settings);
+    using var savedConfig = JsonDocument.Parse(File.ReadAllText(settingsStore.FilePath));
+    Require(!savedConfig.RootElement.TryGetProperty("frontendPort", out _) &&
+        !savedConfig.RootElement.TryGetProperty("frontendBinding", out _), "前端监听不应写到 config.json。");
+
+    var runStore = new DeploymentRunStateStore(root);
+    var legacyState = new DeploymentRunState(root, Guid.NewGuid(), null, null, null, lan.Port, ports.Backend);
+    var statePath = Path.Combine(DeploymentLayout.ManagedRoot(root), "run", "services.json");
+    WriteNew(statePath, JsonSerializer.Serialize(new
+    {
+        legacyState.Root, legacyState.AttemptId, legacyState.Starting, legacyState.Backend, legacyState.Nginx,
+        legacyState.FrontendPort, legacyState.BackendPort
+    }));
+    Require(runStore.Load() == legacyState && legacyState.FrontendAddress == "127.0.0.1", "旧记录没有地址时应兼容原回环默认值。");
+    var lanState = legacyState with { FrontendAddress = lan.Address };
+    File.WriteAllText(statePath, JsonSerializer.Serialize(new
+    {
+        lanState.Root, lanState.AttemptId, lanState.Starting, lanState.Backend, lanState.Nginx,
+        lanState.FrontendPort, lanState.BackendPort, lanState.FrontendAddress
+    }));
+    Require(runStore.Load() == lanState && !lanState.FrontendAlsoLoopback, "旧版单内网地址记录不得误显示回环访问。");
+    var dualState = lanState with { FrontendAlsoLoopback = true };
+    runStore.Save(dualState);
+    Require(runStore.Load() == dualState, "双监听运行记录应保留两个访问地址，不受后续模板修改影响。");
+    Console.WriteLine("[通过] config.json 不保存前端监听，运行记录兼容旧版并保留实际单监听或双监听方式");
+}
+
 static Guid Prepare(string root, string version)
 {
     var id = Guid.NewGuid();
@@ -113,7 +224,7 @@ static void ExpectRefusal(Action action, string reason)
     {
         return;
     }
-    throw new InvalidOperationException($"应拒绝切换：{reason}");
+    throw new InvalidOperationException($"应拒绝操作：{reason}");
 }
 
 static void Require(bool condition, string message)

@@ -6,9 +6,15 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <!-- 直接测试实际切换代码，不引入 GUI 或第三方测试依赖。 -->
+    <!-- 直接检查实际模板、部署记录和文件切换代码，不引入 GUI 或第三方测试依赖。 -->
     <Compile Include="../../src/yuchenDt.Deploy/DeploymentFileSwitch.cs" Link="DeploymentFileSwitch.cs" />
     <Compile Include="../../src/yuchenDt.Deploy/DeploymentLayout.cs" Link="DeploymentLayout.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/DeploymentRunState.cs" Link="DeploymentRunState.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/DeploymentServices.cs" Link="DeploymentServices.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/DeploymentSettings.cs" Link="DeploymentSettings.cs" />
     <Compile Include="../../src/yuchenDt.Deploy/LocalPath.cs" Link="LocalPath.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/NginxConfiguration.cs" Link="NginxConfiguration.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/NginxTemplate.cs" Link="NginxTemplate.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/WindowsChildProcess.cs" Link="WindowsChildProcess.cs" />
   </ItemGroup>
 </Project>

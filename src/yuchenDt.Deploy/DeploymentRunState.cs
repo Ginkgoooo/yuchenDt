@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace yuchenDt.Deploy;
 
 internal sealed record DeploymentRunState(string Root, Guid AttemptId, ServiceKind? Starting, StartedService? Backend, StartedService? Nginx,
-    int FrontendPort = DeploymentLayout.DefaultFrontendPort, int BackendPort = DeploymentLayout.LegacyBackendPort);
+    int FrontendPort = DeploymentLayout.DefaultFrontendPort, int BackendPort = DeploymentLayout.LegacyBackendPort,
+    string FrontendAddress = NginxListenBinding.LoopbackAddress, bool FrontendAlsoLoopback = false);
 
 internal sealed class DeploymentRunStateStore(string root)
 {
@@ -30,6 +31,10 @@ internal sealed class DeploymentRunStateStore(string root)
             throw new IOException($"运行记录与部署目录或服务类型不符：{_path}");
         if (!DeploymentPorts.IsValid(state.FrontendPort) || !DeploymentPorts.IsValid(state.BackendPort) || state.FrontendPort == state.BackendPort)
             throw new IOException($"运行记录中的前后端端口无效：{_path}");
+        // 停止服务时网卡地址可能已变化；这里只核对记录格式，不要求地址仍在本机。
+        if (!NginxListenBinding.IsSupportedAddress(state.FrontendAddress) ||
+            (state.FrontendAlsoLoopback && NginxListenBinding.IsLoopbackAddress(state.FrontendAddress)))
+            throw new IOException($"运行记录中的 Nginx 前端监听地址无效：{_path}");
         return state;
     }
 

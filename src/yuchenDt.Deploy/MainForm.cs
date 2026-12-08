@@ -9,6 +9,13 @@ namespace yuchenDt.Deploy;
 
 internal sealed class MainForm : Form
 {
+    // 独立暂存入口仅用于本地测试；开启服务流程仍会暂存并校验。
+#if DEBUG
+    private const bool ShowStagingButton = true;
+#else
+    private const bool ShowStagingButton = false;
+#endif
+
     private readonly DeploymentSettingsStore _settingsStore;
     private readonly PreflightChecks _preflight;
     private readonly StagingValidation _staging;
@@ -26,8 +33,8 @@ internal sealed class MainForm : Form
     private readonly Button _browseRoot = new() { Text = "选择…", AutoSize = true };
     private readonly ComboBox _apiMode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "/api 前缀规则" };
     private readonly Button _runPreflight = new() { Text = "开始预检", AutoSize = true };
-    private readonly Button _runStaging = new() { Text = "暂存并校验", AutoSize = true };
-    private readonly Button _runDeployment = new() { Text = "一键部署", AutoSize = true };
+    private readonly Button _runStaging = new() { Text = "暂存并校验", AutoSize = true, Visible = ShowStagingButton };
+    private readonly Button _runDeployment = new() { Text = "开启服务", AutoSize = true };
     private readonly Button _mysqlUpdate = new() { Text = "MySQL 增量更新…", AutoSize = true };
     private readonly Button _stopServices = new() { Text = "停止服务", AutoSize = true, Enabled = false };
     private readonly Button _openAccess = new() { Text = "打开访问地址", AutoSize = true, Enabled = false };
@@ -51,7 +58,7 @@ internal sealed class MainForm : Form
     private bool _canStopServices;
     private string? _inspectedRoot;
     private string? _accessUrl;
-    private int _configuredFrontendPort;
+    private NginxListenBinding? _configuredFrontend;
     private int? _recommendedBackendPort;
     private bool _syncingFrontendPort;
 
@@ -167,7 +174,8 @@ internal sealed class MainForm : Form
         for (var row = 0; row < layout.RowCount; row++)
             layout.RowStyles.Add(row == 8 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
 
-        AddFullRow(CreateLabel("暂存校验不替换正式文件；一键部署会切换文件并启动服务，业务由运维登录验收。"), 0);
+        var stagingHint = ShowStagingButton ? "「暂存并校验」不替换正式文件；" : "";
+        AddFullRow(CreateLabel(stagingHint + "「开启服务」会切换文件并启动服务，业务由运维登录验收。"), 0);
         AddPathRow("后端 JAR", _backendJar, _browseJar, 1);
         AddPathRow("前端 ZIP", _frontendZip, _browseZip, 2);
         AddPathRow("部署目录", _deploymentRoot, _browseRoot, 3);
@@ -238,32 +246,35 @@ internal sealed class MainForm : Form
     {
         _syncingFrontendPort = true;
         var input = _frontendPort.Text.Trim();
-        var hasEdit = saveChanges && !_keepDeploymentRoot && _configuredFrontendPort != 0 &&
-            input != _configuredFrontendPort.ToString(CultureInfo.InvariantCulture);
+        var editedFrom = saveChanges && !_keepDeploymentRoot && _configuredFrontend is { } previous &&
+            input != previous.Port.ToString(CultureInfo.InvariantCulture) ? _configuredFrontend : null;
         try
         {
-            var current = _nginxTemplate.ReadPort();
-            if (hasEdit)
+            NginxListenBinding current;
+            if (editedFrom is { } expected)
             {
                 if (!int.TryParse(input, NumberStyles.None, CultureInfo.InvariantCulture, out var port) || !DeploymentPorts.IsValid(port))
                 {
                     _status.Text = "状态：前端端口必须是 1–65535 的整数，未保存";
                     return false;
                 }
-                _nginxTemplate.SavePort(_configuredFrontendPort, port);
-                current = port;
-                _settingsStatus.Text = $"前端端口 {current} 已保存到 Nginx 部署配置，下次部署生效。";
+                current = _nginxTemplate.SavePort(expected, port);
+                _settingsStatus.Text = $"前端监听 {current} 已保存到 Nginx 部署配置，下次部署生效。";
             }
-            _configuredFrontendPort = current;
-            _frontendPort.Text = current.ToString(CultureInfo.InvariantCulture);
+            else
+            {
+                current = _nginxTemplate.ReadBinding();
+            }
+            _configuredFrontend = current;
+            _frontendPort.Text = current.Port.ToString(CultureInfo.InvariantCulture);
             return true;
         }
         catch (Exception ex) when (DeploymentCoordinator.IsOperationError(ex))
         {
-            // 保存出错时保留待提交的输入，后续点击不能悄悄用旧端口继续部署。
-            if (!hasEdit)
+            // 保存出错时保留待提交的输入，后续点击不能用旧的监听地址或端口继续部署。
+            if (editedFrom is null)
             {
-                _configuredFrontendPort = 0;
+                _configuredFrontend = null;
                 _frontendPort.Clear();
             }
             _status.Text = "状态：无法读取或保存 Nginx 部署配置";
@@ -279,7 +290,7 @@ internal sealed class MainForm : Form
 
     private bool TrySaveSettings(DeploymentSettings settings)
     {
-        settings = settings with { FrontendPort = 0 };
+        settings = settings with { LegacyFrontendPort = 0, FrontendBinding = null };
         if (settings == _savedSettings)
             return true;
         if (_settingsReadFailed)
@@ -294,7 +305,7 @@ internal sealed class MainForm : Form
         {
             _settingsStore.Save(settings);
             _savedSettings = settings;
-            _settingsStatus.Text = "路径和后端端口已保存到 config.json；前端端口以 Nginx 部署配置为准。";
+            _settingsStatus.Text = "路径和后端端口已保存到 config.json；前端监听地址和端口以 Nginx 部署配置为准。";
             WriteLog("部署配置已保存");
             return true;
         }
@@ -367,7 +378,7 @@ internal sealed class MainForm : Form
         var confirmation = MessageBox.Show(this,
             $"本次只在部署目录的 .yuchenDt\\staging 下解压文件并运行随包的 nginx.exe -t。" + Environment.NewLine +
             $"部署目录：{settings.DeploymentRoot}" + Environment.NewLine +
-            $"代理规则：{option.Text}；前端 {settings.FrontendPort} → 后端 {settings.BackendPort}" + Environment.NewLine +
+            $"代理规则：{option.Text}；前端 {settings.FrontendBinding} → 后端 {settings.BackendPort}" + Environment.NewLine +
             "不会替换正式文件或启动服务。请确认交付包来源可信，且交付包与部署目录不允许其他低权限用户写入。是否继续？",
             "确认暂存校验", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         if (confirmation != DialogResult.Yes)
@@ -430,11 +441,11 @@ internal sealed class MainForm : Form
             return;
 
         var confirmation = MessageBox.Show(this,
-            $"目标：{settings.DeploymentRoot}\r\n代理：{option.Text}\r\n前端监听：127.0.0.1:{settings.FrontendPort}\r\n后端转发：127.0.0.1:{settings.BackendPort}\r\n\r\n" +
+            $"目标：{settings.DeploymentRoot}\r\n代理：{option.Text}\r\n前端监听：{settings.FrontendBinding}\r\n后端转发：127.0.0.1:{settings.BackendPort}\r\n\r\n" +
             "请确认后端配置实际使用上面的端口；工具不会修改 JAR 或启动参数。\r\n" +
             "本次会切换该目录内的受管文件，并启动后端 JAR 与随包 Nginx。请确认包、JDK 和目录可信，目录不允许其他低权限用户写入，且后端使用的是本次预期的配置与数据库。\r\n" +
             "本操作不会执行 SQL。如本次版本需要数据库更新，请先确认已通过独立入口或其他方式执行成功。\r\n业务由你自行在浏览器登录验收。是否继续？",
-            "确认一键部署", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            "确认开启服务", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         if (confirmation != DialogResult.Yes)
             return;
         if (!TrySaveSettings(settings))
@@ -547,7 +558,11 @@ internal sealed class MainForm : Form
             if (state.NginxLog is not null)
                 details.Add($"Nginx 启动日志：{state.NginxLog}");
             if (_accessUrl is { } accessUrl)
+            {
                 details.Add($"请自行在浏览器登录验收：{accessUrl}");
+                if (state.Ports?.LoopbackAccessUrl is { } loopbackUrl)
+                    details.Add($"部署机本机也可访问：{loopbackUrl}");
+            }
             if (details.Count > 0)
                 _details.AppendText((_details.TextLength == 0 ? "" : Environment.NewLine) + string.Join(Environment.NewLine, details));
             if (!keepStatus && state.MustKeepRoot)
@@ -628,7 +643,7 @@ internal sealed class MainForm : Form
         BackendJar = _backendJar.Text.Trim(),
         FrontendZip = _frontendZip.Text.Trim(),
         DeploymentRoot = _deploymentRoot.Text.Trim(),
-        FrontendPort = _configuredFrontendPort,
+        FrontendBinding = _configuredFrontend,
         BackendPort = ReadBackendPort()
     };
 

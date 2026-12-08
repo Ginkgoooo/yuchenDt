@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Net;
+using System.Net.NetworkInformation;
 
 namespace yuchenDt.Deploy;
 
@@ -50,8 +52,11 @@ internal sealed class PreflightChecks(string packageRoot)
         }
         try
         {
-            _template.ReadForDeployment(settings.FrontendPort);
-            results.Add(new CheckResult("Nginx 部署配置", CheckOutcome.Passed, $"监听 127.0.0.1:{settings.FrontendPort}。"));
+            if (settings.FrontendBinding is not { } frontend)
+                throw new IOException("请先读取有效的 Nginx 前端监听地址和端口。");
+            _template.ReadForDeployment(frontend);
+            RequireLocalFrontendAddress(frontend);
+            results.Add(new CheckResult("Nginx 部署配置", CheckOutcome.Passed, $"监听 {frontend}。"));
         }
         catch (Exception ex) when (DeploymentCoordinator.IsOperationError(ex))
         {
@@ -59,15 +64,27 @@ internal sealed class PreflightChecks(string packageRoot)
         }
         if (settings.PortError is { } error)
             results.Add(new CheckResult("部署端口", CheckOutcome.Failed, error));
-        var ports = new[] { settings.BackendPort.GetValueOrDefault(), settings.FrontendPort }
+        var ports = new[] { settings.BackendPort.GetValueOrDefault(), settings.FrontendBinding?.Port ?? 0 }
             .Where(DeploymentPorts.IsValid).Distinct().ToArray();
         results.AddRange(CheckPorts(ports));
         return new PreflightResult(settings, results, recommendation);
     }
 
+    public static void RequireLocalFrontendAddress(NginxListenBinding frontend)
+    {
+        if (frontend.Address == NginxListenBinding.LoopbackAddress)
+            return;
+
+        var address = IPAddress.Parse(frontend.Address);
+        // 只检查本机网卡地址，不绑定端口，也不探测或改变网络配置。
+        if (!NetworkInterface.GetAllNetworkInterfaces().Any(adapter =>
+            adapter.GetIPProperties().UnicastAddresses.Any(entry => entry.Address.Equals(address))))
+            throw new IOException($"Nginx 监听地址 {address} 未配置在本机网卡上，请检查 deploy-nginx.conf 中的 listen。");
+    }
+
     public static void RequirePortsFree(DeploymentPorts ports)
     {
-        var failures = CheckPorts(ports.Backend, ports.Frontend).Where(item => item.Outcome == CheckOutcome.Failed).ToArray();
+        var failures = CheckPorts(ports.Backend, ports.Frontend.Port).Where(item => item.Outcome == CheckOutcome.Failed).ToArray();
         if (failures.Length > 0)
             throw new IOException(string.Join(Environment.NewLine, failures.Select(item => $"{item.Item}：{item.Detail}")));
     }

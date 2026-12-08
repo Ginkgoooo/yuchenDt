@@ -33,8 +33,9 @@ internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingVa
         var backend = LocalPath.CreateOrdinaryDirectory(Path.Combine(attempt, "backend"));
         File.Copy(jar, Path.Combine(backend, "yuchenDt.jar"), overwrite: false);
 
-        // 大包暂存期间状态可能变化；正式切换前只复查受管进程、端口和实际 JDK 路径。
+        // 大包暂存期间状态可能变化；切换前复查受管进程、前端监听地址、端口和 JDK 路径。
         RequireStopped(root);
+        PreflightChecks.RequireLocalFrontendAddress(ports.Frontend);
         PreflightChecks.RequirePortsFree(ports);
         var (jdk, java) = JdkProbe.Find();
         if (java is null)
@@ -80,7 +81,9 @@ internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingVa
         }
         return new DeploymentView(backendRunning, nginxRunning, pending || starting || unresolvedNginx,
             state?.Backend?.LogPath, state?.Nginx?.LogPath,
-            state is null ? null : new DeploymentPorts(state.FrontendPort, state.BackendPort), stopBlockedReason);
+            state is null ? null : new DeploymentPorts(
+                new NginxListenBinding(state.FrontendAddress, state.FrontendPort, state.FrontendAlsoLoopback), state.BackendPort),
+            stopBlockedReason);
     }
 
     internal static bool IsOperationError(Exception ex) => ex is ArgumentException or IOException or InvalidDataException
@@ -89,7 +92,8 @@ internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingVa
     private void StartServices(string root, Guid attemptId, string java, DeploymentPorts ports, IProgress<string> progress)
     {
         var store = new DeploymentRunStateStore(root);
-        var state = new DeploymentRunState(root, attemptId, null, null, null, ports.Frontend, ports.Backend);
+        var state = new DeploymentRunState(root, attemptId, null, null, null, ports.Frontend.Port, ports.Backend,
+            ports.Frontend.Address, ports.Frontend.AlsoLoopback);
         try
         {
             progress.Report("启动后端 Java");

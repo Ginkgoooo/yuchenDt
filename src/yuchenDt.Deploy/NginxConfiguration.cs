@@ -32,7 +32,7 @@ internal sealed class NginxConfiguration(string packageRoot)
             _ => throw new ArgumentOutOfRangeException(nameof(apiPathMode), "须明确选择是否保留 /api 前缀。")
         };
 
-        // 由模板决定 listen；确认后若端口变化，不能用原先的预检结果继续部署。
+        // 由模板决定 listen；确认后地址或端口变化，不能用原先的预检结果继续部署。
         return _template.ReadForDeployment(ports.Frontend)
             .Replace(NginxTemplate.UpstreamMarker, proxyTarget, StringComparison.Ordinal)
             .Replace(NginxTemplate.DistMarker, ToNginxPath(distRoot), StringComparison.Ordinal);
