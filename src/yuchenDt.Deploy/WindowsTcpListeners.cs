@@ -8,6 +8,8 @@ namespace yuchenDt.Deploy;
 
 internal sealed record TcpListenerOwner(IPEndPoint Endpoint, uint ProcessId);
 
+internal enum ProcessListenerState { Exited, NotListening, Listening }
+
 internal static class WindowsTcpListeners
 {
     private const uint ErrorInsufficientBuffer = 122;
@@ -20,6 +22,18 @@ internal static class WindowsTcpListeners
         if (Socket.OSSupportsIPv6)
             ReadFamily(AddressFamily.InterNetworkV6, listeners);
         return listeners;
+    }
+
+    public static ProcessListenerState InspectProcess(ProcessIdentity identity, int port)
+    {
+        // 先核对可执行路径和创建时间，取监听快照后再用原进程句柄确认未退出，避免 PID 复用导致误报。
+        using var process = WindowsChildProcess.OpenVerified(identity);
+        if (process is null)
+            return ProcessListenerState.Exited;
+        var listening = Read().Any(listener => listener.Endpoint.Port == port && listener.ProcessId == process.Pid);
+        if (process.WaitForExit(0))
+            return ProcessListenerState.Exited;
+        return listening ? ProcessListenerState.Listening : ProcessListenerState.NotListening;
     }
 
     private static void ReadFamily(AddressFamily family, List<TcpListenerOwner> listeners)

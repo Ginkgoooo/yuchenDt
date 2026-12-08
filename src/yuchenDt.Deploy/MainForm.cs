@@ -16,6 +16,8 @@ internal sealed class MainForm : Form
     private const bool ShowStagingButton = false;
 #endif
 
+    private const string ServiceStartingText = "服务启动中...";
+
     private readonly DeploymentSettingsStore _settingsStore;
     private readonly PreflightChecks _preflight;
     private readonly StagingValidation _staging;
@@ -39,6 +41,8 @@ internal sealed class MainForm : Form
     private readonly Button _stopServices = new() { Text = "停止服务", AutoSize = true, Enabled = false };
     private readonly Button _openAccess = new() { Text = "打开访问地址", AutoSize = true, Enabled = false };
     private readonly Label _status = CreateLabel("状态：尚未检查");
+    private readonly Label _backendStatus = CreateLabel("后端：待检查");
+    private readonly System.Windows.Forms.Timer _backendListenerTimer = new() { Interval = 1000 };
     private readonly Label _settingsStatus = CreateLabel("");
     private readonly Label _logStatus = CreateLabel("");
     private readonly TextBox _details = new()
@@ -62,6 +66,8 @@ internal sealed class MainForm : Form
     private NginxListenBinding? _configuredFrontend;
     private int? _recommendedBackendPort;
     private bool _syncingFrontendPort;
+    private (ProcessIdentity Identity, int Port)? _backendListenerTarget;
+    private bool _checkingBackendListener;
 
     public MainForm(DeploymentSettingsStore settingsStore, PreflightChecks preflight, StagingValidation staging,
         DeploymentCoordinator deployment, DeploymentLog log, NginxTemplate nginxTemplate)
@@ -121,6 +127,7 @@ internal sealed class MainForm : Form
             _canStopServices = false;
             _recoverablePid = null;
             _accessUrl = null;
+            SetBackendListenerStatus("后端：待检查");
             _stopServices.Enabled = _openAccess.Enabled = false;
             OnInputChanged(sender, e);
         };
@@ -137,6 +144,7 @@ internal sealed class MainForm : Form
         };
         _stopServices.Click += OnStopClick;
         _openAccess.Click += OnOpenAccessClick;
+        _backendListenerTimer.Tick += RefreshBackendListenerAsync;
         Shown += async (_, _) => await RefreshSelectedDirectoryAsync();
         AcceptButton = _runPreflight;
         ResumeLayout();
@@ -161,6 +169,16 @@ internal sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _backendListenerTarget = null;
+            _backendListenerTimer.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
     private void CreateLayout()
     {
         var layout = new TableLayoutPanel
@@ -168,13 +186,13 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Fill,
             Padding = new Padding(16),
             ColumnCount = 3,
-            RowCount = 11
+            RowCount = 12
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         for (var row = 0; row < layout.RowCount; row++)
-            layout.RowStyles.Add(row == 8 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(row == 9 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
 
         var stagingHint = ShowStagingButton ? "「暂存并校验」不替换正式文件；" : "";
         AddFullRow(CreateLabel(stagingHint + "「开启服务」会切换文件并启动服务，业务由运维登录验收。"), 0);
@@ -202,9 +220,10 @@ internal sealed class MainForm : Form
         actions.Controls.Add(_openAccess);
         AddFullRow(actions, 6);
         AddFullRow(_status, 7);
-        AddFullRow(_details, 8);
-        AddFullRow(_settingsStatus, 9);
-        AddFullRow(_logStatus, 10);
+        AddFullRow(_backendStatus, 8);
+        AddFullRow(_details, 9);
+        AddFullRow(_settingsStatus, 10);
+        AddFullRow(_logStatus, 11);
         Controls.Add(layout);
 
         void AddFullRow(Control control, int row)
@@ -464,6 +483,7 @@ internal sealed class MainForm : Form
             if (_checking)
                 _status.Text = $"状态：{step}…";
         });
+        SetBackendListenerStatus(ServiceStartingText);
         await RunServiceOperationAsync(settings.DeploymentRoot, "部署", () =>
         {
             var (files, archivedPid) = _deployment.Deploy(settings, option.Mode, progress, confirmedPid);
@@ -480,6 +500,7 @@ internal sealed class MainForm : Form
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
 
+        SetBackendListenerStatus("后端：正在停止…");
         await RunServiceOperationAsync(root, "停止服务", () =>
         {
             _deployment.Stop(root);
@@ -529,6 +550,54 @@ internal sealed class MainForm : Form
         }
     }
 
+    private void SetBackendListenerStatus(string text, (ProcessIdentity Identity, int Port)? target = null)
+    {
+        _backendListenerTarget = target;
+        var starting = text == ServiceStartingText;
+        if (_backendStatus.Text != text)
+        {
+            _backendStatus.Text = text;
+            _backendStatus.ForeColor = starting && !SystemInformation.HighContrast ? Color.RoyalBlue : Color.Empty;
+        }
+        _backendListenerTimer.Enabled = starting || target is not null;
+    }
+
+    private async void RefreshBackendListenerAsync(object? sender, EventArgs e)
+    {
+        // 复用一秒一次的定时器，只切换文字颜色，保持文案始终可读。
+        if (_backendStatus.Text == ServiceStartingText)
+            _backendStatus.ForeColor = !SystemInformation.HighContrast && _backendStatus.ForeColor != Color.RoyalBlue
+                ? Color.RoyalBlue : Color.Empty;
+
+        if (_checkingBackendListener || _backendListenerTarget is not { } target)
+            return;
+        _checkingBackendListener = true;
+        try
+        {
+            // 仅用于界面展示；不阻塞 Nginx 启动，也不改变部署或回退判定。
+            var state = await Task.Run(() => DeploymentServices.InspectBackendListener(target.Identity, target.Port));
+            if (_backendListenerTarget != target)
+                return;
+            if (state == ProcessListenerState.Exited)
+                SetBackendListenerStatus("后端：已退出");
+            else
+                SetBackendListenerStatus(state == ProcessListenerState.Listening ? "服务启动完成" : ServiceStartingText, target);
+        }
+        catch (Exception ex) when (DeploymentCoordinator.IsOperationError(ex))
+        {
+            const string text = "后端：无法确认状态";
+            if (_backendListenerTarget == target && _backendStatus.Text != text)
+            {
+                SetBackendListenerStatus(text, target);
+                WriteLog("后端监听状态无法核对", ex);
+            }
+        }
+        finally
+        {
+            _checkingBackendListener = false;
+        }
+    }
+
     private async Task RefreshSelectedDirectoryAsync()
     {
         var root = _deploymentRoot.Text.Trim();
@@ -549,6 +618,17 @@ internal sealed class MainForm : Form
             _canStopServices = state.CanStop;
             _recoverablePid = state.RecoverablePid;
             _accessUrl = state.CanOpen ? state.Ports?.AccessUrl : null;
+            if (state.BackendRunning && state.BackendIdentity is { } identity && state.Ports is { } runningPorts)
+            {
+                // 监测运行记录里的端口，不使用可能已修改的下次部署参数。
+                var target = (identity, runningPorts.Backend);
+                if (_backendListenerTarget != target)
+                    SetBackendListenerStatus(ServiceStartingText, target);
+            }
+            else
+            {
+                SetBackendListenerStatus(state.BackendIdentity is null ? "后端：未运行" : "后端：已退出");
+            }
             if (state.MustKeepRoot && state.Ports is { } ports)
             {
                 // 已运行实例的访问地址以运行记录为准；前端输入框仍对应下次部署模板。
@@ -573,7 +653,7 @@ internal sealed class MainForm : Form
             }
             if (details.Count > 0)
                 _details.AppendText((_details.TextLength == 0 ? "" : Environment.NewLine) + string.Join(Environment.NewLine, details));
-            var runStatus = state.CanOpen ? "已启动，待人工验收"
+            var runStatus = state.CanOpen ? "服务进程已启动，待人工验收"
                 : state.ReviewReason is not null ? "运行记录需核对，见详情"
                 : state.MustKeepRoot ? "部分服务运行，请核对"
                 : state.RecoverablePid is not null ? "服务已停止，可开启（发现残留 PID）" : null;
@@ -586,6 +666,7 @@ internal sealed class MainForm : Form
             _canStopServices = false;
             _recoverablePid = null;
             _accessUrl = null;
+            SetBackendListenerStatus("后端：无法确认状态");
             _status.Text = keepStatus ? $"{_status.Text}；无法核对运行记录" : "状态：无法核对运行记录";
             _details.AppendText($"{Environment.NewLine}{ex.Message}");
             WriteLog("核对运行记录失败", ex);

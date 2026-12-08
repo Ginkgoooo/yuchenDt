@@ -4,7 +4,8 @@ using System.Text.Json;
 namespace yuchenDt.Deploy;
 
 internal sealed record DeploymentView(bool BackendRunning, bool NginxRunning, string? BackendLog, string? NginxLog,
-    DeploymentPorts? Ports = null, string? ReviewReason = null, string? StopBlockedReason = null, StaleNginxPid? RecoverablePid = null)
+    DeploymentPorts? Ports = null, string? ReviewReason = null, string? StopBlockedReason = null, StaleNginxPid? RecoverablePid = null,
+    ProcessIdentity? BackendIdentity = null)
 {
     public bool MustKeepRoot => BackendRunning || NginxRunning || ReviewReason is not null;
     public bool CanOpen => BackendRunning && NginxRunning && ReviewReason is null;
@@ -111,7 +112,7 @@ internal sealed class DeploymentCoordinator(PreflightChecks preflight, StagingVa
             }
         }
         return new DeploymentView(backendRunning, nginxRunning, state?.Backend?.LogPath, state?.Nginx?.LogPath,
-            ports, reviewReason, stopBlockedReason, recoverablePid);
+            ports, reviewReason, stopBlockedReason, recoverablePid, state?.Backend?.Identity);
     }
 
     private static (bool Backend, bool Nginx) InspectProcesses(DeploymentRunState? state, bool checkExited)

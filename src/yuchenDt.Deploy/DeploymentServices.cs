@@ -68,6 +68,13 @@ internal sealed class DeploymentServices(string packageRoot)
     public static bool IsRunning(StartedService service, bool treatReusedPidAsExited = false) =>
         WindowsChildProcess.IsStillRunning(service.Identity, treatReusedPidAsExited);
 
+    public static ProcessListenerState InspectBackendListener(ProcessIdentity identity, int port)
+    {
+        if (!string.Equals(Path.GetFileName(identity.ExecutablePath), "java.exe", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("后端进程记录不是 java.exe，无法核对监听状态。");
+        return WindowsTcpListeners.InspectProcess(identity, port);
+    }
+
     public static void RequireNginxWorkersExited(StartedService nginx)
     {
         RequireKind(nginx, ServiceKind.Nginx);

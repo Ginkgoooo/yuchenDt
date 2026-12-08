@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using MySql.Data.MySqlClient;
@@ -25,7 +27,7 @@ if (args is ["--fake-exit"])
 if (args.Length != 0)
     throw new ArgumentException("测试不接受任意工作目录或可执行文件参数。");
 
-// 用测试程序自身模拟子进程；不调用 Java、Nginx，不绑定端口，不读取真实部署目录。
+// 用测试程序自身模拟子进程；只监听系统分配的回环端口，不调用 Java、Nginx，不读取真实部署目录。
 var sandbox = Directory.CreateTempSubdirectory("yuchenDt-process-checks-").FullName;
 Console.WriteLine($"测试目录：{sandbox}");
 var host = Environment.ProcessPath ?? throw new InvalidOperationException("无法确认测试宿主路径。");
@@ -51,6 +53,28 @@ try
         Require(!first.WaitForExit(0) && !other.WaitForExit(0), "身份不符时不能停止任一进程。");
         Console.WriteLine("[通过] 错误的创建时间或程序路径不会被认可");
 
+        using (var self = Process.GetCurrentProcess())
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var owner = new ProcessIdentity(checked((uint)self.Id), self.StartTime.ToFileTimeUtc(), host);
+            Require(WindowsTcpListeners.InspectProcess(owner, port) == ProcessListenerState.Listening,
+                "端口和监听进程身份相符时应确认监听。");
+            Require(WindowsTcpListeners.InspectProcess(firstIdentity, port) == ProcessListenerState.NotListening,
+                "端口由另一进程监听时不能判为目标已监听。");
+            try
+            {
+                _ = WindowsTcpListeners.InspectProcess(owner with { CreationFileTime = owner.CreationFileTime - 1 }, port);
+                throw new InvalidOperationException("监听者 PID 相同但创建时间不同，不能确认监听。");
+            }
+            catch (IOException ex) when (ex.Message.Contains("不符", StringComparison.Ordinal)) { }
+            listener.Stop();
+            Require(WindowsTcpListeners.InspectProcess(owner, port) == ProcessListenerState.NotListening,
+                "端口关闭后不应继续判为已监听。");
+        }
+        Console.WriteLine("[通过] 按端口和完整进程身份确认监听，拒绝其他进程与错误创建时间");
+
         first.Dispose();
         detached = true;
         using (File.Open(gatePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) { }
@@ -65,7 +89,9 @@ try
             Require(reopened.WaitForExit(0), "应确认目标子进程已退出。");
         }
         Require(!other.WaitForExit(0), "另一同名测试进程不能被停止。");
-        Console.WriteLine("[通过] 重新核对身份后只停止指定进程");
+        Require(WindowsTcpListeners.InspectProcess(firstIdentity, 8183) == ProcessListenerState.Exited,
+            "目标进程退出后应显示已退出，不看端口是否由别人占用。");
+        Console.WriteLine("[通过] 重新核对身份后只停止指定进程，且可识别进程已退出");
     }
     finally
     {

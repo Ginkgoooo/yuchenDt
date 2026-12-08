@@ -9,6 +9,7 @@
     <!-- 原样使用主工具的进程与脚本实现；不需要 JDK、Nginx、MySQL 服务或测试框架。 -->
     <PackageReference Include="MySql.Data" Version="26.10.0" />
     <Compile Include="../../src/yuchenDt.Deploy/WindowsChildProcess.cs" Link="WindowsChildProcess.cs" />
+    <Compile Include="../../src/yuchenDt.Deploy/WindowsTcpListeners.cs" Link="WindowsTcpListeners.cs" />
     <Compile Include="../../src/yuchenDt.Deploy/LocalPath.cs" Link="LocalPath.cs" />
     <Compile Include="../../src/yuchenDt.Deploy/MySqlScriptRunner.cs" Link="MySqlScriptRunner.cs" />
   </ItemGroup>
